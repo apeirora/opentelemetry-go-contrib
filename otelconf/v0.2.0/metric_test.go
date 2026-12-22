@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -1151,11 +1150,116 @@ func TestNewIncludeExcludeFilter(t *testing.T) {
 			wantPass: []string{"bar"},
 			wantFail: []string{"foo"},
 		},
+		{
+			name: "exclude-star-wildcard",
+			attributeKeys: new(IncludeExclude{
+				Excluded: []string{"secret.*", "process.*"},
+			}),
+			wantPass: []string{"service.name", "secret", "my.secret.token"},
+			wantFail: []string{"secret.token", "secret.", "process.command_args"},
+		},
+		{
+			name: "exclude-question-wildcard",
+			attributeKeys: new(IncludeExclude{
+				Excluded: []string{"process.?ommand_args"},
+			}),
+			wantPass: []string{"process.ommand_args", "process.xxommand_args", "service.name"},
+			wantFail: []string{"process.command_args"},
+		},
+		{
+			name: "include-wildcard",
+			attributeKeys: new(IncludeExclude{
+				Included: []string{"http.*.size", "service.name"},
+			}),
+			wantPass: []string{"http.request.size", "http.response.body.size", "http..size", "service.name"},
+			wantFail: []string{"http.size", "http.request.sizes", "service.version"},
+		},
+		{
+			name: "wildcards-are-case-sensitive",
+			attributeKeys: new(IncludeExclude{
+				Included: []string{"Foo.*"},
+			}),
+			wantPass: []string{"Foo.bar"},
+			wantFail: []string{"foo.bar"},
+		},
+		{
+			name: "wildcard-matches-whole-key",
+			attributeKeys: new(IncludeExclude{
+				Included: []string{"a*b*c"},
+			}),
+			wantPass: []string{"abc", "aXbYc", "abbbcbc", "a.b.c"},
+			wantFail: []string{"ab", "abcd", "xabc", "bc"},
+		},
+		{
+			name: "wildcard-matches-single-character-not-byte",
+			attributeKeys: new(IncludeExclude{
+				Included: []string{"k?y"},
+			}),
+			wantPass: []string{"key", "k\u00e9y"},
+			wantFail: []string{"ky", "keey"},
+		},
+		{
+			name: "star-only-matches-everything-including-empty-key",
+			attributeKeys: new(IncludeExclude{
+				Included: []string{"*"},
+			}),
+			wantPass: []string{"", "a", "service.name", "k\u00e9y"},
+			wantFail: nil,
+		},
+		{
+			name: "empty-key-does-not-match-literal-pattern",
+			attributeKeys: new(IncludeExclude{
+				Included: []string{"foo"},
+			}),
+			wantPass: []string{"foo"},
+			wantFail: []string{""},
+		},
+		{
+			name: "multiple-stars-backtrack",
+			attributeKeys: new(IncludeExclude{
+				Included: []string{"a*b*c"},
+			}),
+			wantPass: []string{"aXbYbZc", "abXbc"},
+			wantFail: []string{"aXbYbZ", "aXbYbZcd"},
+		},
+		{
+			name: "consecutive-stars",
+			attributeKeys: new(IncludeExclude{
+				Included: []string{"a**b"},
+			}),
+			wantPass: []string{"ab", "aXb", "aXXXb", "abab"},
+			wantFail: []string{"a", "b", "aXbX"},
+		},
+		{
+			name: "backtrack-over-multi-byte-characters",
+			attributeKeys: new(IncludeExclude{
+				Included: []string{"*\u00e9?z"},
+			}),
+			wantPass: []string{"\u00e9\u00e9\u00e9xz", "a\u00e9\u4e16z"},
+			wantFail: []string{"\u00e9z", "a\u00e9\u4e16\u4e16z"},
+		},
+		{
+			name: "exclude-wins-over-include-for-identical-entries",
+			attributeKeys: new(IncludeExclude{
+				Included: []string{"foo", "bar"},
+				Excluded: []string{"foo"},
+			}),
+			wantPass: []string{"bar"},
+			wantFail: []string{"foo", "baz"},
+		},
+		{
+			name: "exclude-wins-over-include-for-overlapping-patterns",
+			attributeKeys: new(IncludeExclude{
+				Included: []string{"service.*"},
+				Excluded: []string{"service.instance.*"},
+			}),
+			wantPass: []string{"service.name", "service.version"},
+			wantFail: []string{"service.instance.id", "host.name"},
+		},
 	}
 	for _, tt := range testCases {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := newIncludeExcludeFilter(tt.attributeKeys)
-			require.NoError(t, err)
+			got := newIncludeExcludeFilter(tt.attributeKeys)
 			for _, pass := range tt.wantPass {
 				require.True(t, got(attribute.KeyValue{Key: attribute.Key(pass), Value: attribute.StringValue("")}))
 			}
@@ -1166,12 +1270,111 @@ func TestNewIncludeExcludeFilter(t *testing.T) {
 	}
 }
 
-func TestNewIncludeExcludeFilterError(t *testing.T) {
-	_, err := newIncludeExcludeFilter(new(IncludeExclude{
-		Included: []string{"foo"},
-		Excluded: []string{"foo"},
-	}))
-	require.Equal(t, fmt.Errorf("attribute cannot be in both include and exclude list: foo"), err)
+func BenchmarkNewIncludeExcludeFilter(b *testing.B) {
+	keys := []attribute.KeyValue{
+		attribute.String("service.name", ""),
+		attribute.String("http.request.method", ""),
+		attribute.String("process.command_args", ""),
+		attribute.String("secret.token", ""),
+		attribute.String("k\u00e9y.\u4e16\u754c", ""),
+	}
+	benchCases := []struct {
+		name  string
+		lists *IncludeExclude
+	}{
+		{
+			name: "literal",
+			lists: new(IncludeExclude{
+				Included: []string{"service.name", "http.request.method", "process.command_args"},
+				Excluded: []string{"secret.token"},
+			}),
+		},
+		{
+			name: "wildcard",
+			lists: new(IncludeExclude{
+				Included: []string{"http.*", "service.*", "process.?ommand_args"},
+				Excluded: []string{"secret.*"},
+			}),
+		},
+		{
+			name: "mixed",
+			lists: new(IncludeExclude{
+				Included: []string{"service.name", "http.*", "process.?ommand_args"},
+				Excluded: []string{"secret.token", "*.\u4e16\u754c"},
+			}),
+		},
+	}
+	for _, bc := range benchCases {
+		b.Run(bc.name, func(b *testing.B) {
+			filter := newIncludeExcludeFilter(bc.lists)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				for _, kv := range keys {
+					_ = filter(kv)
+				}
+			}
+		})
+	}
+}
+
+func TestPrometheusResourceConstantLabels(t *testing.T) {
+	tests := []struct {
+		name      string
+		rcl       *IncludeExclude
+		wantLabel bool
+	}{
+		{name: "empty", rcl: &IncludeExclude{}},
+		{name: "empty lists", rcl: &IncludeExclude{Included: []string{}, Excluded: []string{}}},
+		{name: "included", rcl: &IncludeExclude{Included: []string{"service.name"}}, wantLabel: true},
+		{name: "excluded wildcard", rcl: &IncludeExclude{Excluded: []string{"service.*"}}},
+		{name: "included wildcard", rcl: &IncludeExclude{Included: []string{"service.*"}}, wantLabel: true},
+		{name: "excluded wins over included", rcl: &IncludeExclude{Included: []string{"service.name"}, Excluded: []string{"service.*"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Prometheus{
+				Host:                       new("localhost"),
+				Port:                       new(0),
+				WithResourceConstantLabels: tt.rcl,
+			}
+			rs, err := prometheusReader(t.Context(), &cfg)
+			require.NoError(t, err)
+
+			mp := sdkmetric.NewMeterProvider(
+				sdkmetric.WithReader(rs),
+				sdkmetric.WithResource(resource.NewSchemaless(attribute.String("service.name", "svc"))),
+			)
+			t.Cleanup(func() {
+				//nolint:usetesting // required to avoid getting a canceled context at cleanup.
+				require.NoError(t, mp.Shutdown(context.Background()))
+			})
+			c, err := mp.Meter("test").Int64Counter("test_counter")
+			require.NoError(t, err)
+			c.Add(t.Context(), 1)
+
+			addr := rs.(readerWithServer).server.Addr
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/metrics", http.NoBody)
+			require.NoError(t, err)
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, resp.Body.Close()) })
+			var body bytes.Buffer
+			_, err = body.ReadFrom(resp.Body)
+			require.NoError(t, err)
+
+			var series []string
+			for line := range strings.Lines(body.String()) {
+				if strings.HasPrefix(line, "test_counter") {
+					series = append(series, line)
+				}
+			}
+			require.NotEmpty(t, series, body.String())
+			for _, line := range series {
+				assert.Equal(t, tt.wantLabel, strings.Contains(line, `service_name="svc"`), line)
+			}
+		})
+	}
 }
 
 func TestPrometheusIPv6(t *testing.T) {
@@ -1254,18 +1457,6 @@ func TestPrometheusReaderErrorCases(t *testing.T) {
 				WithResourceConstantLabels: &IncludeExclude{},
 			},
 			errMsg: "binding address",
-		},
-		{
-			name: "invalid with_resource_constant_labels",
-			config: &Prometheus{
-				Host: new("localhost"),
-				Port: new(0),
-				WithResourceConstantLabels: &IncludeExclude{
-					Included: []string{"foo"},
-					Excluded: []string{"foo"},
-				},
-			},
-			errMsg: "attribute cannot be in both include and exclude list",
 		},
 	}
 
@@ -1350,7 +1541,7 @@ func TestPrometheusReaderDotStyleLabels(t *testing.T) {
 	addr := reader.(readerWithServer).server.Addr
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/metrics", http.NoBody)
 	require.NoError(t, err)
-	req.Header.Set("Accept", "application/openmetrics-text; version=1.0.0; escaping=allow-utf-8")
+	req.Header.Set("Accept", "text/plain; version=0.0.4; escaping=allow-utf-8")
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
 	defer resp.Body.Close()

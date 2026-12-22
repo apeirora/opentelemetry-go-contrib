@@ -342,6 +342,28 @@ func TestLogProcessor(t *testing.T) {
 			wantProcessor: sdklog.NewBatchProcessor(otlpGRPCExporter),
 		},
 		{
+			name: "batch/otlp-grpc-exporter-ipv4-endpoint",
+			processor: LogRecordProcessor{
+				Batch: &BatchLogRecordProcessor{
+					MaxExportBatchSize: new(1),
+					ExportTimeout:      new(0),
+					MaxQueueSize:       new(1),
+					ScheduleDelay:      new(0),
+					Exporter: LogRecordExporter{
+						OTLPGrpc: &OTLPGrpcExporter{
+							Endpoint:    new("127.0.0.1:4317"),
+							Compression: new("gzip"),
+							Timeout:     new(1000),
+							Headers: []NameStringValuePair{
+								{Name: "test", Value: new("test1")},
+							},
+						},
+					},
+				},
+			},
+			wantProcessor: sdklog.NewBatchProcessor(otlpGRPCExporter),
+		},
+		{
 			name: "batch/otlp-grpc-invalid-endpoint",
 			processor: LogRecordProcessor{
 				Batch: &BatchLogRecordProcessor{
@@ -911,4 +933,56 @@ func (*grpcLogsCollector) Export(
 	_ *collogpb.ExportLogsServiceRequest,
 ) (*collogpb.ExportLogsServiceResponse, error) {
 	return &collogpb.ExportLogsServiceResponse{}, nil
+}
+
+func Test_otlpHTTPLogExporterIgnoresEndpointEnv(t *testing.T) {
+	tests := []struct {
+		name     string
+		path     string
+		wantPath string
+	}{
+		{name: "with path", path: "/custom/logs", wantPath: "/custom/logs"},
+		{name: "without path", wantPath: "/v1/logs"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var configured, env pathRecorder
+			httpsURL, caFile := startTLSServer(t, &configured)
+			httpSrv := httptest.NewServer(&env)
+			defer httpSrv.Close()
+			t.Setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", httpSrv.URL+"/env/logs")
+
+			exporter, err := otlpHTTPLogExporter(t.Context(), &OTLPHttpExporter{
+				Endpoint: new(httpsURL + tt.path),
+				Tls:      &HttpTls{CaFile: new(caFile)},
+			})
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, exporter.Shutdown(t.Context())) }()
+
+			logFactory := sdklogtest.RecordFactory{Body: attribute.StringValue("test")}
+			require.NoError(t, exporter.Export(t.Context(), []sdklog.Record{logFactory.NewRecord()}))
+
+			assert.Equal(t, []string{tt.wantPath}, configured.Paths())
+			assert.Empty(t, env.Paths())
+		})
+	}
+}
+
+func Test_otlpHTTPLogExporterEndpointWithOtherScheme(t *testing.T) {
+	var configured pathRecorder
+	httpsURL, caFile := startTLSServer(t, &configured)
+
+	// Only the host and the path are used from an endpoint with a scheme
+	// other than http or https.
+	exporter, err := otlpHTTPLogExporter(t.Context(), &OTLPHttpExporter{
+		Endpoint: new("other" + httpsURL[len("https"):] + "/custom/logs"),
+		Tls:      &HttpTls{CaFile: new(caFile)},
+	})
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, exporter.Shutdown(t.Context())) }()
+
+	logFactory := sdklogtest.RecordFactory{Body: attribute.StringValue("test")}
+	require.NoError(t, exporter.Export(t.Context(), []sdklog.Record{logFactory.NewRecord()}))
+
+	assert.Equal(t, []string{"/custom/logs"}, configured.Paths())
 }

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"time"
 
@@ -141,13 +142,19 @@ func otlpHTTPLogExporter(ctx context.Context, otlpConfig *OTLPHttpExporter) (sdk
 		if err != nil {
 			return nil, errors.Join(newErrInvalid("endpoint parsing failed"), err)
 		}
-		opts = append(opts, otlploghttp.WithEndpoint(u.Host))
-
-		if u.Scheme == "http" {
-			opts = append(opts, otlploghttp.WithInsecure())
-		}
-		if u.Path != "" {
-			opts = append(opts, otlploghttp.WithURLPath(u.Path))
+		if u.Scheme == "http" || u.Scheme == "https" {
+			// Unlike WithEndpoint, WithEndpointURL also sets the scheme and
+			// path, so neither is taken from an endpoint environment variable.
+			opts = append(opts, otlploghttp.WithEndpointURL(*otlpConfig.Endpoint))
+			if u.Path == "" {
+				// WithEndpointURL uses the root path for a URL without a path.
+				opts = append(opts, otlploghttp.WithURLPath("/v1/logs"))
+			}
+		} else {
+			opts = append(opts, otlploghttp.WithEndpoint(u.Host))
+			if u.Path != "" {
+				opts = append(opts, otlploghttp.WithURLPath(u.Path))
+			}
 		}
 	}
 	if otlpConfig.Compression != nil {
@@ -186,9 +193,14 @@ func otlpGRPCLogExporter(ctx context.Context, otlpConfig *OTLPGrpcExporter) (sdk
 	var opts []otlploggrpc.Option
 
 	if otlpConfig.Endpoint != nil {
-		u, err := url.ParseRequestURI(*otlpConfig.Endpoint)
+		endpoint := *otlpConfig.Endpoint
+		u, err := url.ParseRequestURI(endpoint)
 		if err != nil {
-			return nil, errors.Join(newErrInvalid("endpoint parsing failed"), err)
+			if _, _, splitErr := net.SplitHostPort(endpoint); splitErr != nil {
+				return nil, errors.Join(newErrInvalid("endpoint parsing failed"), err)
+			}
+
+			u = &url.URL{Host: endpoint}
 		}
 		// ParseRequestURI leaves the Host field empty when no
 		// scheme is specified (i.e. localhost:4317). This check is

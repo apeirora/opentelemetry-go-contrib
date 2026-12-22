@@ -5,7 +5,6 @@ package x
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -14,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/resource"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 )
 
 func TestNewResource(t *testing.T) {
@@ -148,34 +147,16 @@ func TestResourceOptsWithDetectors(t *testing.T) {
 			wantProcessAttribute: true,
 		},
 		{
-			name: "aws.ecs-detector-only",
-			detectors: []ExperimentalResourceDetector{
-				{AWSECS: ExperimentalAWSECSResourceDetector{}},
-			},
-		},
-		{
-			name: "aws.eks-detector-only",
-			detectors: []ExperimentalResourceDetector{
-				{AWSEKS: ExperimentalAWSEKSResourceDetector{}},
-			},
-		},
-		{
-			name: "all-cloud-detectors",
+			name: "aws.ec2-detector-only",
 			detectors: []ExperimentalResourceDetector{
 				{AWSEC2: ExperimentalAWSEC2ResourceDetector{}},
-				{AWSECS: ExperimentalAWSECSResourceDetector{}},
-				{AWSEKS: ExperimentalAWSEKSResourceDetector{}},
-				{GCP: ExperimentalGCPResourceDetector{}},
 			},
 			wantEC2Attributes:  true,
 			wantHostAttributes: true,
 		},
 		{
-			name: "all-detectors",
+			name: "all-local-detectors",
 			detectors: []ExperimentalResourceDetector{
-				{AWSECS: ExperimentalAWSECSResourceDetector{}},
-				{AWSEKS: ExperimentalAWSEKSResourceDetector{}},
-				{GCP: ExperimentalGCPResourceDetector{}},
 				{Container: ExperimentalContainerResourceDetector{}},
 				{Host: ExperimentalHostResourceDetector{}},
 				{Process: ExperimentalProcessResourceDetector{}},
@@ -220,6 +201,43 @@ func TestResourceOptsWithDetectors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResourceOptsWithAWSDetectors(t *testing.T) {
+	tests := []struct {
+		name     string
+		detector ExperimentalResourceDetector
+	}{
+		{
+			name:     "aws.ec2",
+			detector: ExperimentalResourceDetector{AWSEC2: ExperimentalAWSEC2ResourceDetector{}},
+		},
+		{
+			name:     "aws.ecs",
+			detector: ExperimentalResourceDetector{AWSECS: ExperimentalAWSECSResourceDetector{}},
+		},
+		{
+			name:     "aws.eks",
+			detector: ExperimentalResourceDetector{AWSEKS: ExperimentalAWSEKSResourceDetector{}},
+		},
+		{
+			name:     "aws.lambda",
+			detector: ExperimentalResourceDetector{AWSLambda: ExperimentalAWSLambdaResourceDetector{}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Len(t, resourceOpts([]ExperimentalResourceDetector{tt.detector}), 1)
+		})
+	}
+}
+
+func TestResourceOptsGCP(t *testing.T) {
+	opts := resourceOpts([]ExperimentalResourceDetector{
+		{GCP: ExperimentalGCPResourceDetector{}},
+	})
+	assert.Len(t, opts, 1)
 }
 
 func TestResourceOptsAzureVM(t *testing.T) {
@@ -343,20 +361,21 @@ func TestNewResourceWithDetectionDoesNotOverrideConfiguredAttributes(t *testing.
 	assert.Contains(t, gotAttrs, semconv.ServiceInstanceIDKey)
 }
 
-func TestNewResourceWithDetectionAttributesFilterError(t *testing.T) {
+func TestNewResourceWithDetectionAttributesFilterOverlap(t *testing.T) {
 	got, err := newResource(t.Context(), &Resource{
 		DetectionDevelopment: &ExperimentalResourceDetection{
 			Detectors: []ExperimentalResourceDetector{
 				{Host: ExperimentalHostResourceDetector{}},
 			},
 			Attributes: &IncludeExclude{
-				Included: []string{"foo"},
-				Excluded: []string{"foo"},
+				Included: []string{"host.*"},
+				Excluded: []string{"host.*"},
 			},
 		},
 	})
-	require.Equal(t, fmt.Errorf("attribute cannot be in both include and exclude list: foo"), err)
+	require.NoError(t, err)
 	assert.True(t, got.Set().HasValue(semconv.ServiceNameKey))
+	assert.False(t, got.Set().HasValue(semconv.HostNameKey))
 }
 
 func stubIMDS(t *testing.T) {

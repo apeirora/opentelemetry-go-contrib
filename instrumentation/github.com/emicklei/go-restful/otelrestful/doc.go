@@ -3,11 +3,12 @@
 
 // Package otelrestful instruments github.com/emicklei/go-restful.
 //
-// Instrumentation is provided to trace the emicklei/go-restful/v3
+// Instrumentation is provided to trace and record metrics for the emicklei/go-restful/v3
 // package (https://github.com/emicklei/go-restful).
 //
 // Instrumentation of an incoming request is achieved via a go-restful
-// FilterFunc called `OTelFilterFunc` which may be applied at any one of
+// [restful.FilterFunction] called [OTelFilter] which may be applied at any one
+// of:
 //   - the container level
 //   - webservice level
 //   - route level
